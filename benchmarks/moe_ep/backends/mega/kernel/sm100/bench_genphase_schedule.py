@@ -119,7 +119,7 @@ from flashinfer.moe_ep import (
     finalize_moe_ep_runtime,
 )
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-from flashinfer.moe_ep.kernel_src.sm100 import next_cutedsl_megamoe as pkg
+from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
 assert Path(flashinfer.__file__).resolve().is_relative_to(source)
 rank, world = int(os.environ.get("RANK", "0")), int(os.environ.get("WORLD_SIZE", "1"))
@@ -250,7 +250,7 @@ try:
             tuning_live_tokens=args.live_tokens,
         )
         cfg = dataclasses.replace(
-            backend._genphase_config(fleet), apply_topk_at_fc1=early
+            backend._genphase_config(fleet), apply_routing_weights_before_fc2=early
         )
         report["resolved_schedule_policy"] = cfg.schedule_policy
         report["resolved_tile"] = cfg.resolved_mma_tiler_mnk

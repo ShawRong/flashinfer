@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe")
+pytest.importorskip("flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification")
 
 from .test_nvfp4_cutedsl_kernel_vs_reference import (  # noqa: E402, F401 -- shared pytest fixture
     w4a16_single_rank_runtime,
@@ -185,6 +185,8 @@ def test_mega_layer_graph_capture_replay_matches_eager(
     from flashinfer.moe_ep import MoEEpTensors
 
     _require_blackwell()
+    if backend_name == "mxfp8" and hidden % 128:
+        pytest.skip("mxfp8 requires hidden % 128 == 0")
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     if backend_name == "w4a16":

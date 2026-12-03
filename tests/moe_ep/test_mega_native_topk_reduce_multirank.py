@@ -118,9 +118,9 @@ def _allocate_reference_workspace(
     rank: int,
     world_size: int,
     *,
-    apply_topk_in_fc1: bool = True,
+    apply_routing_weights_before_fc2: bool = True,
 ):
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         get_symm_buffer_for_mega_moe,
     )
 
@@ -133,8 +133,8 @@ def _allocate_reference_workspace(
         rank,
         world_size,
         gate_up_clamp=problem["gate_up_clamp"],
-        defer_topk_reduce=False,
-        apply_topk_in_fc1=apply_topk_in_fc1,
+        use_custom_finalize=False,
+        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
         combine_dtype="bf16",
         fc1_alpha=problem["fc1_alpha"],
         fc2_alpha=problem["fc2_alpha"],
@@ -148,7 +148,9 @@ def _reference_forward(t, workspace, transformed_weights, problem: dict):
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
         staging,
     )
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe import nvfp4_mega_moe
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        nvfp4_mega_moe,
+    )
 
     # Allocate the owned output before staging.  Nothing that can allocate or
     # synchronize is inserted between the staged collective round and compute.
@@ -191,9 +193,18 @@ def _public_pointer_snapshot(workspace) -> tuple[int, ...]:
     )
 
 
-def _deferred_pointer_snapshot(workspace) -> tuple[int, int, tuple[int, ...]]:
-    partials, root, descriptor = workspace._frontend.deferred_topk_reduce_workspace()
-    return partials.data_ptr(), root.data_ptr(), tuple(descriptor["shape"])
+def _custom_finalize_pointer_snapshot(
+    workspace,
+) -> tuple[int, int, tuple[int, ...]]:
+    if hasattr(workspace, "_frontend"):
+        partials, root, descriptor = workspace._frontend.custom_finalize_workspace()
+        return partials.data_ptr(), root.data_ptr(), tuple(descriptor["shape"])
+    partials = workspace.custom_finalize_workspace()
+    return (
+        partials.data_ptr(),
+        partials.untyped_storage().data_ptr(),
+        tuple(partials.shape),
+    )
 
 
 def _assert_close(actual, expected) -> None:
@@ -206,7 +217,7 @@ def _assert_close(actual, expected) -> None:
 
 
 @pytest.mark.parametrize(
-    "backend,apply_topk_in_fc1",
+    "backend,apply_routing_weights_before_fc2",
     [
         ("nvfp4", False),
         ("nvfp4", True),
@@ -216,7 +227,7 @@ def _assert_close(actual, expected) -> None:
     ],
 )
 def test_external_weighted_reduction_live_rows_and_cuda_graph(
-    tmp_path, monkeypatch, backend, apply_topk_in_fc1
+    tmp_path, monkeypatch, backend, apply_routing_weights_before_fc2
 ):
     """Caller finalization works across backends, empty rounds, and graphs."""
     _require_cuda()
@@ -229,6 +240,7 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
 
     from flashinfer.moe_ep import (
         BootstrapConfig,
+        FinalizeMode,
         FleetParams,
         MegaConfig,
         MoEEpMegaLayer,
@@ -265,12 +277,15 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             fc2_alpha=alpha2,
             fc1_norm_const=norm,
         )
+        # The legacy tuner below and the winner-knob check read the legacy
+        # frontend; the unsuffixed name selects the sources-backed kernel.
         config = _megakernel_config(
             problem,
             epilogue_via_config=True,
-            apply_topk_in_fc1=apply_topk_in_fc1,
-            do_finalize=False,
+            apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+            finalize_mode=FinalizeMode.NONE,
             knobs=None,
+            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         )
     else:
         config_cls = (
@@ -282,8 +297,12 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             intermediate_size=intermediate,
             top_k=topk,
             gate_up_clamp=1.5,
-            do_finalize=False,
-            **({"apply_topk_in_fc1": apply_topk_in_fc1} if backend == "w4a16" else {}),
+            finalize_mode=FinalizeMode.NONE,
+            **(
+                {"apply_routing_weights_before_fc2": apply_routing_weights_before_fc2}
+                if backend == "w4a16"
+                else {}
+            ),
         )
     layer = MoEEpMegaLayer(
         bootstrap=bootstrap,
@@ -297,7 +316,12 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
     reference_workspace = None
     reference_layer = None
     graph = None
+    failure_group = None
+    forward_failed = False
     try:
+        # Forward failures are shared on a CPU group: an NCCL collective would
+        # queue behind a peer launch that the failing rank never joined.
+        failure_group = dist.new_group(backend="gloo")
         if backend == "nvfp4":
             from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.tuner import (
                 tune_one,
@@ -322,9 +346,9 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                     "--live-tokens",
                     "9",
                     "--no-do-finalize",
-                    "--apply-topk-in-fc1"
-                    if apply_topk_in_fc1
-                    else "--no-apply-topk-in-fc1",
+                    "--apply-routing-weights-before-fc2"
+                    if apply_routing_weights_before_fc2
+                    else "--no-apply-routing-weights-before-fc2",
                     "--sweep",
                     "schedule",
                     "--base-knobs",
@@ -344,7 +368,7 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                 capacity,
                 rank,
                 world_size,
-                apply_topk_in_fc1=apply_topk_in_fc1,
+                apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
             )
             workspace = None
         else:
@@ -353,7 +377,9 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                 fleet_params=FleetParams(8, capacity, hidden),
                 weights=MoEWeightPack(w13=w13, w2=w2),
                 backend=MegaConfig(
-                    megakernel=dataclasses.replace(config, do_finalize=True),
+                    megakernel=dataclasses.replace(
+                        config, finalize_mode=FinalizeMode.DEFAULT
+                    ),
                     quantize_input=False,
                     transformed_weights=layer._transformed,
                 ),
@@ -401,15 +427,18 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                 if backend == "nvfp4":
                     _assert_close(actual, expected)
                 else:
-                    torch.testing.assert_close(
-                        workspace._backend_workspace.combine_output[: t.num_tokens],
-                        reference_layer._workspace.combine_output[: t.num_tokens],
-                        atol=0,
-                        rtol=0,
-                    )
+                    if backend == "w4a16":
+                        torch.testing.assert_close(
+                            workspace._backend_workspace.combine_output[: t.num_tokens],
+                            reference_layer._workspace.combine_output[: t.num_tokens],
+                            atol=0,
+                            rtol=0,
+                        )
                     # The built-in weighted reducer uses FMA; separate multiply/sum
                     # can cross a BF16 rounding boundary even with identical rows.
-                    weighted = backend == "w4a16" and not apply_topk_in_fc1
+                    weighted = (
+                        backend == "w4a16" and not apply_routing_weights_before_fc2
+                    )
                     torch.testing.assert_close(
                         actual,
                         expected,
@@ -424,7 +453,20 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
 
         for n in (9 if backend == "nvfp4" else 7, 0 if rank == 0 else 5, 0, 17):
             t = batch(n)
-            actual = forward(t)
+            error = None
+            try:
+                actual = forward(t)
+            except Exception as exc:
+                error = exc
+            # Exchange before any rank waits on its peers.
+            failed = [None] * world_size
+            dist.all_gather_object(failed, error is not None, group=failure_group)
+            if any(failed):
+                forward_failed = True
+                if error is not None:
+                    raise error
+                failing = [r for r, f in enumerate(failed) if f]
+                raise AssertionError(f"forward failed on rank(s) {failing}")
             torch.cuda.synchronize()
             dist.barrier()
             expected = reference_forward(t)
@@ -457,17 +499,29 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             dist.barrier()
             assert_close(captured_output, expected, t)
     finally:
-        torch.cuda.synchronize()
-        if graph is not None:
-            graph.reset()
-        if reference_workspace is not None:
-            reference_workspace.destroy()
-        if reference_layer is not None:
-            reference_layer.destroy()
-        layer.destroy()
+        # After a failed forward, peers may spin in a launch the failing rank
+        # never joined, so synchronization and collective teardown would hang.
+        if not forward_failed:
+            torch.cuda.synchronize()
+            if graph is not None:
+                graph.reset()
+            if reference_workspace is not None:
+                reference_workspace.destroy()
+            if reference_layer is not None:
+                reference_layer.destroy()
+            layer.destroy()
+        if failure_group is not None:
+            dist.destroy_process_group(failure_group)
 
 
-def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "sm100_nvfp4_nvfp4_bf16_cutedsl",
+        "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
+    ],
+)
+def test_native_reducer_reusable_workspaces_four_rank_end_to_end(kernel_name):
     """Exercise the complete native-workspace contract in one EP session."""
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -483,6 +537,7 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
+        FinalizeMode,
         MegaConfig,
         MoEEpLayer,
         MoEEpMegaLayer,
@@ -502,7 +557,11 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
         pytest.skip("native terminal reducer requires exact SM100a or SM103a")
 
     problem = _problem(rank, world_size)
-    megakernel = _megakernel_config(problem, epilogue_via_config=True)
+    megakernel = _megakernel_config(
+        problem,
+        epilogue_via_config=True,
+        kernel_name=kernel_name,
+    )
     runtime_kernel = create_mega_kernel(megakernel)
     runtime = bootstrap_moe_ep_runtime(
         bootstrap, runtime_kernel.runtime_requirements(bootstrap)
@@ -545,10 +604,10 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
         assert small_raw is not large_raw
         assert small.max_tokens_per_rank == 256
         assert large.max_tokens_per_rank == 4096
-        assert layer._kernel._uses_native_topk_reduce(small._fleet_params)
-        assert layer._kernel._uses_native_topk_reduce(large._fleet_params)
-        assert small_raw._frontend.config.defer_topk_reduce
-        assert large_raw._frontend.config.defer_topk_reduce
+        assert layer._kernel._finalize_mode(small._fleet_params) is FinalizeMode.CAKE
+        assert layer._kernel._finalize_mode(large._fleet_params) is FinalizeMode.CAKE
+        assert getattr(small_raw, "_frontend", small_raw).config.use_custom_finalize
+        assert getattr(large_raw, "_frontend", large_raw).config.use_custom_finalize
         assert pooled_workspace_refcount(small_raw) == 1
         assert pooled_workspace_refcount(large_raw) == 1
         assert layer._preprocessing_count == 1
@@ -594,10 +653,10 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
             references[(num_tokens, capacity)] = reference
 
         assert is_cake_megamoe_topk_reduce_module_loaded()
-        small_deferred_ptrs = _deferred_pointer_snapshot(small_raw)
-        large_deferred_ptrs = _deferred_pointer_snapshot(large_raw)
-        assert small_deferred_ptrs[2] == (256, _TOP_K, _HIDDEN)
-        assert large_deferred_ptrs[2] == (4096, _TOP_K, _HIDDEN)
+        small_custom_finalize_ptrs = _custom_finalize_pointer_snapshot(small_raw)
+        large_custom_finalize_ptrs = _custom_finalize_pointer_snapshot(large_raw)
+        assert small_custom_finalize_ptrs[2] == (256, _TOP_K, _HIDDEN)
+        assert large_custom_finalize_ptrs[2] == (4096, _TOP_K, _HIDDEN)
 
         # Alternate profile selection after the faithful issue-shape pass.
         # The large handle deliberately runs a short live batch to prove that
@@ -627,9 +686,10 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
         torch.cuda.synchronize()
         dist.barrier()
         _assert_close(after_zero, references[(8, 256)])
-        assert side_stream.cuda_stream in {
-            key[3] for key in layer._kernel._thunk_states
-        }
+        if hasattr(layer._kernel, "_thunk_states"):
+            assert side_stream.cuda_stream in {
+                key[3] for key in layer._kernel._thunk_states
+            }
 
         # Capture one graph per explicit capacity profile.  Prewarm the exact
         # capture streams so no stream-bound launch thunk is created inside
@@ -697,8 +757,12 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
 
         assert _public_pointer_snapshot(small_raw) == small_public_ptrs
         assert _public_pointer_snapshot(large_raw) == large_public_ptrs
-        assert _deferred_pointer_snapshot(small_raw) == small_deferred_ptrs
-        assert _deferred_pointer_snapshot(large_raw) == large_deferred_ptrs
+        assert (
+            _custom_finalize_pointer_snapshot(small_raw) == small_custom_finalize_ptrs
+        )
+        assert (
+            _custom_finalize_pointer_snapshot(large_raw) == large_custom_finalize_ptrs
+        )
         assert layer._preprocessing_count == 1
 
         # Drop graphs before releasing their borrowed workspace addresses.

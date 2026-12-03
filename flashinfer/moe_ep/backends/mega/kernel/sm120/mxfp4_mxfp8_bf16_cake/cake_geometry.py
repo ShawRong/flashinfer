@@ -14,7 +14,7 @@
 
 """Host geometry of the parametric Cake SM120 MegaMoE device source.
 
-The device source ``cake_sm120_megamoe_kernel.cuh`` (``kernel_src/sm120/cake_mxfp4_megamoe/src/``)
+The device source ``cake_sm120_megamoe_kernel.cuh`` (``kernels/cake/mxfp4_megamoe_sm120/``)
 is one CUDA source with compile-time parameters (EP world size, global expert count, top-k,
 max rows per rank, hidden size, intermediate size, shared expert on/off, SwiGLU clamp,
 return-codec overflow capacity, LSA copier count).  Every
@@ -38,8 +38,10 @@ from typing import Any, Callable
 
 MAX_ROWS_QUANTUM = 128
 # The kernel's ``active_rows`` scalar packs this call's rows (low 16 bits) and the largest
-# per-rank row count of the call (high 16 bits): a host ABI limit on the row capacity.
-ACTIVE_ROWS_FIELD_MAX = 0xFFFF
+# per-rank row count of the call (high bits).  It is a signed 32-bit kernel argument whose
+# high half the kernel decodes with an arithmetic shift, so the row count must fit in 15 bits:
+# a host ABI limit on the row capacity.
+ACTIVE_ROWS_FIELD_MAX = 0x7FFF
 # Supported region: the parameter domain the generator traced and verified (bucket discovery
 # and compile grid).  The source's own guards cover the switch tuples and integer ranges;
 # these bounds keep deployments inside the verified expert-count domain.
@@ -84,7 +86,7 @@ class KernelParams:
         return self.experts // self.ranks
 
     def device_parameters(self) -> tuple[int, ...]:
-        """Values in the order of ``flashinfer.moe_ep.kernel_src.sm120.cake_mxfp4_megamoe.DEVICE_PARAMETERS``."""
+        """Values in the order of ``flashinfer.moe_ep.shims.sm120.cake_mxfp4.DEVICE_PARAMETERS``."""
 
         return (
             self.ranks,
@@ -242,7 +244,7 @@ def _from_json(data: dict[str, Any]) -> _Geometry:
 
 @functools.cache
 def _geometry() -> _Geometry:
-    from ......kernel_src.sm120.cake_mxfp4_megamoe import read_geometry
+    from flashinfer.moe_ep.shims.sm120.cake_mxfp4 import read_geometry
 
     return _from_json(read_geometry())
 
@@ -306,7 +308,7 @@ def resolve(
     check_supported_region(params)
     if params.max_rows > ACTIVE_ROWS_FIELD_MAX:
         raise GeometryError(
-            f"max_rows {params.max_rows} exceeds the kernel ABI's 16-bit active_rows field "
+            f"max_rows {params.max_rows} exceeds the kernel ABI's 15-bit active_rows field "
             f"(at most {ACTIVE_ROWS_FIELD_MAX // MAX_ROWS_QUANTUM * MAX_ROWS_QUANTUM} rows per rank)"
         )
     env = params.env()
